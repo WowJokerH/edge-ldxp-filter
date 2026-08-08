@@ -5,6 +5,8 @@
   const API_URL = "/merchantApi/MyParent/searchGoodsList";
   const MAX_FETCH_PAGES = 500;
   const DEFAULT_FETCH_SIZE = 50;
+  const FETCH_PAGE_INTERVAL_MS = 4000;
+  const FETCH_PAGE_RETRY_DELAYS_MS = [30000, 60000, 120000];
   const RECOGNIZED_HOSTS = new Set(["pay.ldxp.cn", "www.ldxp.cn"]);
   const MINI_WIDTH = 62;
   const MINI_HEIGHT = 62;
@@ -77,20 +79,54 @@
     try {
       const parsed = JSON.parse(raw);
       if (typeof parsed === "string") {
-        return parsed;
+        return parsed.trim();
       }
-      return parsed.value || parsed.token || parsed.access_token || parsed.accessToken || raw;
+      const candidates = [
+        parsed.value,
+        parsed.token,
+        parsed.access_token,
+        parsed.accessToken,
+        parsed.data?.value,
+        parsed.data?.token,
+        parsed.data?.access_token,
+        parsed.data?.accessToken,
+        parsed.data?.data?.token,
+        parsed.data?.data?.access_token,
+        parsed.data?.data?.accessToken
+      ];
+      const token = candidates.find((value) => typeof value === "string" && value.trim());
+      return token ? token.trim() : "";
     } catch (_) {
-      return raw;
+      return raw.trim();
     }
   };
 
   const getToken = () => {
     const keys = ["auth-token", "Merchant-Token", "merchant-token", "token", "Authorization"];
+    const storages = [];
+    try {
+      storages.push(localStorage);
+    } catch (_) {
+      // Ignore storage access failures and let the cookie session authenticate the request.
+    }
+    try {
+      storages.push(sessionStorage);
+    } catch (_) {
+      // Ignore storage access failures and let the cookie session authenticate the request.
+    }
     for (const key of keys) {
-      const value = localStorage.getItem(key);
-      if (value) {
-        return normalizeToken(value);
+      for (const storage of storages) {
+        try {
+          const value = storage.getItem(key);
+          if (value) {
+            const token = normalizeToken(value);
+            if (token) {
+              return token;
+            }
+          }
+        } catch (_) {
+          // Storage access can fail when the page has restricted storage access.
+        }
       }
     }
     return "";
@@ -217,21 +253,21 @@
       <div class="ldxp-body">
         <div class="ldxp-controls">
           <label>
-            <span>关键词</span>
-            <input data-field="keyword" type="search" placeholder="商品名 / 店铺 / 分类">
+            <span>商品关键词</span>
+            <input data-field="keyword" type="search" placeholder="商品名称关键词">
           </label>
           <label>
             <span>商品类型</span>
             <select data-field="goodsType">
               <option value="">全部</option>
               <option value="card">卡密</option>
-              <option value="knowledge">知识</option>
+              <option value="article">知识</option>
               <option value="resource">资源</option>
-              <option value="rights">权益</option>
+              <option value="equity">权益</option>
             </select>
           </label>
           <label>
-            <span>拉取页数</span>
+            <span>最多拉取页数</span>
             <input data-field="pages" type="number" min="1" max="${MAX_FETCH_PAGES}" value="5">
           </label>
           <label>
@@ -388,7 +424,14 @@
     pageSize: asNumber(field("pageSize").value, 10)
   });
 
-  const normalizeList = (payload) => Array.isArray(payload?.data?.list) ? payload.data.list : [];
+  const normalizePage = (payload) => {
+    const list = Array.isArray(payload?.data?.list) ? payload.data.list : [];
+    const total = asNumber(payload?.data?.total, null);
+    return {
+      list,
+      total: Number.isFinite(total) && total >= 0 ? total : null
+    };
+  };
 
   const buildRequestBody = (page, filters) => ({
     current: page,
@@ -398,29 +441,106 @@
     keywords: filters.keyword
   });
 
-  const postMerchantApi = async (url, body, signal) => {
-    const token = getToken();
-    if (!token) {
-      throw new Error("没有在 localStorage 中找到 auth-token，请先登录链动小铺后台。");
+  const describeHtmlResponse = (raw, url) => {
+    const lower = raw.toLocaleLowerCase();
+    if (lower.includes("err_blocked_by_client") || lower.includes("blocked by client")) {
+      return { kind: "浏览器拦截页", retryable: false, authenticationPage: false };
+    }
+    if (/captcha|challenge|waf|安全验证|安全校验|人机验证|verify you are human/i.test(lower)) {
+      return { kind: "站点安全校验页", retryable: false, authenticationPage: false };
+    }
+    if (/login|signin|登录|重新登录/i.test(lower) || /\/login(?:[/?#]|$)/i.test(url)) {
+      return { kind: "登录页", retryable: false, authenticationPage: true };
+    }
+    const title = raw.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]
+      ?.replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    return {
+      kind: title ? `网页（${title.slice(0, 80)}）` : "HTML 页面",
+      retryable: true,
+      authenticationPage: false
+    };
+  };
+
+  const parseMerchantApiResponse = async (response) => {
+    const contentType = response.headers.get("content-type")?.toLocaleLowerCase() || "";
+    const raw = (await response.text()).replace(/^\uFEFF/, "").trim();
+    const looksLikeHtml = contentType.includes("text/html") || /^</.test(raw);
+    const responseInfo = `HTTP ${response.status}${contentType ? `，${contentType}` : ""}`;
+
+    if (looksLikeHtml) {
+      const redirectedToLogin = response.redirected && /login|signin|登录/i.test(response.url);
+      const htmlResponse = describeHtmlResponse(raw, response.url);
+      const error = new Error(
+        redirectedToLogin || htmlResponse.authenticationPage
+          ? "登录状态可能已失效，接口跳转到了登录页。请刷新原站并重新登录后重试。"
+          : htmlResponse.retryable
+            ? `原站暂时返回了${htmlResponse.kind}而不是 JSON（${responseInfo}），通常是连续请求触发了限流。`
+            : `接口返回了${htmlResponse.kind}而不是 JSON（${responseInfo}），请处理页面拦截后重试。`
+      );
+      error.isHtmlResponse = true;
+      error.isTransientHtmlResponse = htmlResponse.retryable && !redirectedToLogin;
+      error.isAuthenticationPage = htmlResponse.authenticationPage || redirectedToLogin;
+      throw error;
     }
 
-    const response = await fetch(url, {
-      method: "POST",
-      credentials: "include",
-      headers: {
-        "Content-Type": "application/json;charset=UTF-8",
-        "Accept": "application/json, text/plain, */*",
-        "Merchant-Token": token
-      },
-      body: JSON.stringify(body),
-      signal
-    });
+    if (!raw) {
+      throw new Error(`接口返回为空（HTTP ${response.status}），请稍后重试。`);
+    }
+
+    let payload;
+    try {
+      payload = JSON.parse(raw);
+    } catch (_) {
+      throw new Error(`接口返回的不是有效 JSON（HTTP ${response.status}），请稍后重试。`);
+    }
 
     if (!response.ok) {
-      throw new Error(`接口请求失败：HTTP ${response.status}`);
+      throw new Error(payload?.msg || payload?.message || `接口请求失败：HTTP ${response.status}`);
     }
 
-    const payload = await response.json();
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      throw new Error("接口返回格式异常，请稍后重试。");
+    }
+
+    return payload;
+  };
+
+  const postMerchantApi = async (url, body, signal, options = {}) => {
+    const token = getToken();
+    const { allowCookieFallback = true } = options;
+    const requestUrl = new URL(url, location.origin).href;
+    const request = (includeToken) => {
+      const headers = {
+        "Content-Type": "application/json;charset=UTF-8",
+        "Accept": "application/json, text/plain, */*",
+        "X-Requested-With": "XMLHttpRequest"
+      };
+      if (includeToken && token) {
+        headers["Merchant-Token"] = token;
+      }
+      return fetch(requestUrl, {
+        method: "POST",
+        credentials: "include",
+        headers,
+        body: JSON.stringify(body),
+        signal
+      });
+    };
+
+    let response = await request(true);
+    let payload;
+    try {
+      payload = await parseMerchantApiResponse(response);
+    } catch (error) {
+      if (!error.isHtmlResponse || !token || !allowCookieFallback) {
+        throw error;
+      }
+      response = await request(false);
+      payload = await parseMerchantApiResponse(response);
+    }
+
     if (payload.code !== 1) {
       throw new Error(payload.msg || payload.message || `接口返回异常：${payload.code}`);
     }
@@ -429,8 +549,64 @@
   };
 
   const fetchPage = async (page, filters, signal) => {
-    const payload = await postMerchantApi(API_URL, buildRequestBody(page, filters), signal);
-    return normalizeList(payload);
+    const payload = await postMerchantApi(API_URL, buildRequestBody(page, filters), signal, {
+      allowCookieFallback: page === 1
+    });
+    return normalizePage(payload);
+  };
+
+  const waitForFetchDelay = (milliseconds, signal) =>
+    new Promise((resolve, reject) => {
+      let timer;
+      const abort = () => {
+        window.clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+        const error = new Error("The operation was aborted.");
+        error.name = "AbortError";
+        reject(error);
+      };
+
+      if (signal?.aborted) {
+        abort();
+        return;
+      }
+
+      timer = window.setTimeout(() => {
+        signal?.removeEventListener("abort", abort);
+        resolve();
+      }, milliseconds);
+      signal?.addEventListener("abort", abort, { once: true });
+    });
+
+  const fetchPageWithRetry = async (page, filters, signal) => {
+    let lastError;
+
+    for (let attempt = 0; attempt <= FETCH_PAGE_RETRY_DELAYS_MS.length; attempt += 1) {
+      try {
+        return await fetchPage(page, filters, signal);
+      } catch (error) {
+        lastError = error;
+        const canRetry = error.isTransientHtmlResponse && attempt < FETCH_PAGE_RETRY_DELAYS_MS.length;
+        if (!canRetry || error.name === "AbortError") {
+          break;
+        }
+
+        const delay = FETCH_PAGE_RETRY_DELAYS_MS[attempt];
+        setStatus(
+          `第 ${page} 页疑似触发原站限流，冷却 ${Math.ceil(delay / 1000)} 秒后重试（${attempt + 1}/${FETCH_PAGE_RETRY_DELAYS_MS.length}）`,
+          "busy"
+        );
+        await waitForFetchDelay(delay, signal);
+      }
+    }
+
+    if (lastError?.name === "AbortError") {
+      throw lastError;
+    }
+
+    const pageError = new Error(`第 ${page} 页请求失败：${lastError?.message || "未知错误"}`);
+    pageError.isHtmlResponse = Boolean(lastError?.isHtmlResponse);
+    throw pageError;
   };
 
   const applyFilters = () => {
@@ -603,13 +779,20 @@
     render();
 
     try {
+      let serverTotal = null;
       for (let page = 1; page <= filters.pages; page += 1) {
+        if (page > 1) {
+          await waitForFetchDelay(FETCH_PAGE_INTERVAL_MS, state.abortController.signal);
+        }
         setStatus(`正在请求第 ${page} / ${filters.pages} 页...`, "busy");
-        const list = await fetchPage(page, filters, state.abortController.signal);
+        const { list, total } = await fetchPageWithRetry(page, filters, state.abortController.signal);
+        if (total !== null) {
+          serverTotal = total;
+        }
         state.raw.push(...list);
         state.lastSummary = `已拉取 ${state.raw.length} 条，筛选后 ${state.filtered.length} 条`;
 
-        if (list.length < DEFAULT_FETCH_SIZE) {
+        if ((serverTotal !== null && state.raw.length >= serverTotal) || list.length < DEFAULT_FETCH_SIZE) {
           break;
         }
       }
