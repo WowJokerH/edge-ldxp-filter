@@ -5,8 +5,7 @@
   const API_URL = "/merchantApi/MyParent/searchGoodsList";
   const LOGICAL_FETCH_PAGE_SIZE = 50;
   const MAX_API_FETCH_SIZE = 500;
-  const MAX_API_REQUESTS_PER_RUN = 15;
-  const MAX_FETCH_PAGES = (MAX_API_FETCH_SIZE * MAX_API_REQUESTS_PER_RUN) / LOGICAL_FETCH_PAGE_SIZE;
+  const MAX_FETCH_PAGES = 500;
   const FETCH_PAGE_INTERVAL_MS = 1000;
   const FETCH_PAGE_RETRY_DELAYS_MS = [1000, 1000, 1000];
   const RECOGNIZED_HOSTS = new Set(["wzyp.cn", "pay.ldxp.cn", "www.ldxp.cn"]);
@@ -825,12 +824,6 @@
         ) {
           apiPageSize = list.length;
           apiRequestLimit = Math.ceil(itemLimit / apiPageSize);
-          if (apiRequestLimit > MAX_API_REQUESTS_PER_RUN) {
-            throw new Error(
-              `原站每批实际只返回 ${apiPageSize} 条，当前范围需要 ${apiRequestLimit} 次请求，` +
-              `会超过已确认的限流阈值。请减少最多拉取页数，或填写商品关键词后再试。`
-            );
-          }
         }
 
         const remaining = itemLimit - state.raw.length;
@@ -854,7 +847,10 @@
       if (error.name === "AbortError") {
         setStatus("已停止拉取", "warn");
       } else {
-        setStatus(error.message || "拉取失败", "error");
+        const partialDataNote = state.raw.length
+          ? `（已保留 ${state.raw.length} 条已成功拉取的数据）`
+          : "";
+        setStatus(`${error.message || "拉取失败"}${partialDataNote}`, "error");
       }
       applyFilters();
     } finally {
